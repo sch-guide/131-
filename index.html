@@ -8,7 +8,7 @@ content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
-<meta name="ui-version" content="132-ratio-20260724-2">
+<meta name="ui-version" content="131-page006-2026083102">
 
 <title>131병동 간호사전</title>
 
@@ -17,6 +17,28 @@ content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable
 href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.css">
 
 <script>
+// Check a small uncached manifest when returning to an already-open book.
+const APP_REVISION = 2026083102;
+let versionCheckAt = 0;
+async function checkAppVersion(){
+    if(location.protocol === "file:" || document.hidden || Date.now() - versionCheckAt < 60000) return;
+    versionCheckAt = Date.now();
+    try {
+        const versionUrl = new URL("version.json", location.href);
+        versionUrl.searchParams.set("check", String(Date.now()));
+        const response = await fetch(versionUrl, { cache:"no-store" });
+        if(!response.ok) return;
+        const version = await response.json();
+        if(Number.isSafeInteger(version.revision) && version.revision > APP_REVISION){
+            const freshUrl = new URL(location.href);
+            freshUrl.searchParams.set("v", String(version.revision));
+            location.replace(freshUrl.href);
+        }
+    } catch(err){ console.warn("새 버전 확인 지연:", err); }
+}
+window.addEventListener("pageshow", checkAppVersion);
+document.addEventListener("visibilitychange", checkAppVersion);
+
 if("scrollRestoration" in history){
     history.scrollRestoration = "manual";
 }
@@ -77,6 +99,17 @@ body{
     align-items:center;
 }
 
+.page-number-badge{
+    position:absolute; bottom:5px; right:7px; z-index:2;
+    padding:2px 6px; border-radius:5px; background:rgba(255,255,255,.9);
+    color:#1B2A4A; font:12px sans-serif; pointer-events:none;
+}
+.image-retry{
+    position:absolute; top:45%; left:10%; width:80%; z-index:3;
+    padding:16px; border:1px solid #C89B5C; border-radius:10px;
+    color:#1B2A4A; background:#fff8e8; cursor:pointer;
+}
+.gallery-item{position:relative;}
 .page img{
     width:100%;
     height:100%;
@@ -1357,6 +1390,10 @@ const pages = [
     ...fileNames2.map(name => ({ folder:"ebook2", name }))
 ];
 
+const requestedPage = Number(new URLSearchParams(location.search).get("page"));
+const initialPageIndex = Number.isInteger(requestedPage) && requestedPage >= 1 && requestedPage <= pages.length
+    ? requestedPage - 1 : 0;
+
 const IMAGE_BUCKET = "ebook-images-131";
 const SUPABASE_URL = "https://tbozucbxbevwaylizwkq.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_phnt6OibXp3WITDvB7nceQ_loYXfad_";
@@ -1410,17 +1447,67 @@ async function fetchImageBlobUrl(item){
     return data.signedUrl;
 }
 
-async function loadImgEl(imgEl, item){
-    if(!imgEl || !item || imgEl.dataset.loaded === "1"){
-        return;
-    }
+const pendingImageLoads = new WeakMap();
 
-    try {
-        imgEl.src = await fetchImageBlobUrl(item);
-        imgEl.dataset.loaded = "1";
-    } catch(err){
-        console.error("이미지 로드 실패:", assetPath(item), err);
-    }
+function waitForImage(imgEl, url){
+    return new Promise((resolve, reject) => {
+        const cleanup = () => {
+            clearTimeout(timer);
+            imgEl.removeEventListener("load", onLoad);
+            imgEl.removeEventListener("error", onError);
+        };
+        const onLoad = () => {
+            cleanup();
+            if(imgEl.naturalWidth > 0) resolve();
+            else reject(new Error("빈 이미지 응답"));
+        };
+        const onError = () => { cleanup(); reject(new Error("이미지 다운로드 실패")); };
+        const timer = setTimeout(() => { cleanup(); reject(new Error("이미지 다운로드 시간 초과")); }, 20000);
+        imgEl.addEventListener("load", onLoad);
+        imgEl.addEventListener("error", onError);
+        imgEl.src = url;
+        if(imgEl.complete && imgEl.naturalWidth > 0) onLoad();
+    });
+}
+
+function showImageRetry(imgEl, item){
+    const parent = imgEl.parentElement;
+    if(!parent || parent.querySelector(".image-retry")) return;
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "image-retry";
+    retry.textContent = Number(item.name.slice(0, 3)) + "번 이미지를 불러오지 못했습니다. 눌러서 다시 시도하세요.";
+    retry.onclick = (event) => {
+        event.stopPropagation();
+        retry.remove();
+        loadImgEl(imgEl, item);
+    };
+    parent.appendChild(retry);
+}
+
+function loadImgEl(imgEl, item){
+    if(!imgEl || !item) return Promise.resolve(false);
+    if(imgEl.dataset.loaded === "1") return Promise.resolve(true);
+    if(pendingImageLoads.has(imgEl)) return pendingImageLoads.get(imgEl);
+    const pending = (async () => {
+        try {
+            const url = await fetchImageBlobUrl(item);
+            await waitForImage(imgEl, url);
+            imgEl.dataset.loaded = "1";
+            imgEl.parentElement?.querySelector(".image-retry")?.remove();
+            return true;
+        } catch(err){
+            imgEl.dataset.loaded = "0";
+            signedUrlCache.delete(assetPath(item));
+            showImageRetry(imgEl, item);
+            console.error("이미지 로드 실패:", assetPath(item), err);
+            return false;
+        } finally {
+            pendingImageLoads.delete(imgEl);
+        }
+    })();
+    pendingImageLoads.set(imgEl, pending);
+    return pending;
 }
 
 const lazyThumbObserver = new IntersectionObserver((entries) => {
@@ -1612,7 +1699,7 @@ async function initAuthAndBoot(){
         if(readerImgs[0].dataset.loaded !== "1"){
             throw new Error("access-denied");
         }
-        for(let i = 1; i <= 5; i++){
+        for(let i = Math.max(1, initialPageIndex - 1); i <= Math.min(pages.length - 1, initialPageIndex + 6); i++){
             loadImgEl(readerImgs[i], pages[i]);
         }
         authLoading.classList.add("hidden");
@@ -1665,7 +1752,7 @@ if(authFormEl){
                 document.getElementById("authGate").classList.remove("show");
                 const readerImgs = book.querySelectorAll(".page img");
                 await loadImgEl(readerImgs[0], pages[0]);
-                for(let i = 1; i <= 5; i++){
+                for(let i = Math.max(1, initialPageIndex - 1); i <= Math.min(pages.length - 1, initialPageIndex + 6); i++){
                     loadImgEl(readerImgs[i], pages[i]);
                 }
             } else if(data === "inactive"){
@@ -1701,6 +1788,9 @@ const categories = [
       ];
       
 const manualKeywords = {
+    "약제팀": [5, 6],
+    "불출": [5, 6],
+    "약조제": [5, 6],
     "저혈당": [134],
     "혈당": [134],
     "고혈당": [134],
@@ -1717,7 +1807,7 @@ const manualKeywords = {
     "Tonsillectomy": [23],
     "Adenoidectomy": [23]
 };
-let currentViewerIndex = 0;
+let currentViewerIndex = initialPageIndex;
 let ocrLoadPromise = null;
 
 function getOcrTexts(){
@@ -1770,6 +1860,10 @@ pages.forEach((item, index) => {
     img.dataset.pageIndex = String(index);
 
     page.appendChild(img);
+    const pageNumber = document.createElement("span");
+    pageNumber.className = "page-number-badge";
+    pageNumber.textContent = (index + 1) + " / " + pages.length;
+    page.appendChild(pageNumber);
     book.appendChild(page);
 });
 
@@ -1785,7 +1879,7 @@ const pageFlip = new St.PageFlip(
         maxHeight:4000,
         showCover:false,
         usePortrait:true,
-        startPage:0,
+        startPage:initialPageIndex,
         autoSize:false,
         mobileScrollSupport:true,
         flippingTime:500,
